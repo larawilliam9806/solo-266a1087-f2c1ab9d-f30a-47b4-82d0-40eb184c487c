@@ -365,3 +365,163 @@ def test_repeated_eviction_accumulates_lost_segments(sampler, store, clock, sett
     archived = store.get_trace("victim")
     assert archived["dropped"] is True
     assert archived["dropped_segments"] >= 1
+
+
+# -- scheduler --------------------------------------------------------------
+def test_idle_sweep_never_scans_the_staging_table(sampler, clock):
+    """An idle round must cost one heap peek, not a walk over staged traces."""
+    start = clock.now - 500
+    sampler.ingest(span("t", "a", start))
+
+    class GuardDict(dict):
+        def values(self):
+            raise AssertionError("sweep iterated the staging table")
+
+        def items(self):
+            raise AssertionError("sweep iterated the staging table")
+
+        def __iter__(self):
+            raise AssertionError("sweep iterated the staging table")
+
+    sampler._traces = GuardDict(sampler._traces)
+    # Nothing is due yet: the round must touch only the heap top.
+    assert sampler.sweep() == {"retried": 0, "expired": 0}
+    assert sampler.staged_summary("t") is not None
+
+
+def test_re_reported_deadline_extension_defeats_old_schedule(
+    sampler, store, clock, settings
+):
+    """补报推后截止时间后，按旧时间点排定的清扫不得删掉这条链路。"""
+    start = clock.now - 1_000
+    sampler.ingest(span("t", "a", start))
+    old_window_end = start + settings.retention_ms
+
+    # Just before the original deadline, a later-starting segment extends
+    # the trace's window.
+    clock.advance(settings.retention_ms - 2_000)
+    late_start = clock.now - 500
+    sampler.ingest(span("t", "b", late_start, parent="a"))
+
+    # Past the original deadline: the stale schedule entry fires here, but
+    # the trace must survive.
+    clock.advance(3_000)
+    assert clock.now > old_window_end
+    sampler.sweep()
+    assert sampler.staged_summary("t") is not None
+
+    # Only once the extended window closes is the state released.
+    clock.advance(settings.retention_ms)
+    sampler.sweep()
+    assert sampler.staged_summary("t") is None
+
+
+def test_recycled_trace_id_is_not_killed_by_old_schedule(
+    sampler, store, clock, settings
+):
+    """无错链路被淘汰后，同一 trace ID 的新暂存不能被旧调度记录清掉。"""
+    start = clock.now - 500
+    sampler.ingest(span("victim", "v-0", start))
+    old_window_end = start + settings.retention_ms
+    clock.advance(1)
+    for i in range(settings.max_staged_spans):
+        sampler.ingest(span("filler", f"f-{i}", start))
+    assert sampler.staged_summary("victim") is None  # evicted
+
+    # The same trace ID stages again; its window restarts from now.
+    clock.advance(1)
+    sampler.ingest(span("victim", "v-1", clock.now))
+    assert sampler.staged_summary("victim") is not None
+
+    # The evicted state's schedule entry fires at the old deadline; it must
+    # not touch the new state.
+    clock.advance(old_window_end + 1 - clock.now)
+    sampler.sweep()
+    summary = sampler.staged_summary("victim")
+    assert summary is not None
+    assert summary["staged_spans"] == 1
+
+    # The new state expires only at its own deadline.
+    clock.advance(settings.retention_ms)
+    sampler.sweep()
+    assert sampler.staged_summary("victim") is None
+
+
+def test_failed_write_retry_is_scheduled_at_backoff_time(
+    settings, store, clock
+):
+    """写盘失败后，调度堆顶的到期时间就是退避重试时间。"""
+    from app.sampler import TailSampler
+
+    flaky = FlakyStore(store, failures=1)
+    sampler = TailSampler(flaky, settings, clock=clock)
+    start = clock.now - 500
+    assert sampler.ingest(span("t", "gw", start, error=True))["status"] == "write_failed"
+
+    # The heap top is exactly the backoff instant, and a sweep before it
+    # must not hammer the disk.
+    assert sampler._sched[0][0] == clock.now + settings.retry_base_ms
+    assert sampler.sweep() == {"retried": 0, "expired": 0}
+    assert flaky.attempts == 1
+
+    # At the backoff instant the sweeper retries on its own.
+    clock.advance(settings.retry_base_ms)
+    result = sampler.sweep()
+    assert result["retried"] == 1
+    assert flaky.attempts == 2
+    assert store.get_trace("t")["span_count"] == 1
+
+
+def test_schedule_records_stay_linear_in_staged_traces(
+    sampler, store, clock, settings
+):
+    """调度记录总量至多随当前暂存链路数线性增长。"""
+    start = clock.now - 500
+    sampler.ingest(span("hot", "gw", start, error=True))  # archived at once
+    # Every late merge triggers a flush and a re-arm; without compaction the
+    # heap would grow by one record per report.
+    for i in range(300):
+        sampler.ingest(span("hot", f"m-{i}", start + 1, parent="gw"))
+    assert len(sampler._sched) <= 2 * len(sampler._traces) + 64
+
+    # Trace churn under capacity: evictions leave stale entries behind, and
+    # the bound must still hold.
+    for i in range(300):
+        sampler.ingest(span(f"churn-{i}", "a", start))
+    assert len(sampler._sched) <= 2 * len(sampler._traces) + 64
+
+
+def test_sweeper_retry_write_does_not_block_staging(settings, store, clock):
+    """清扫线程等 SQLite 写盘时，其他链路照常暂存。"""
+    from app.sampler import TailSampler
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowRetryStore(FlakyStore):
+        def write_trace(self, *args, **kwargs):
+            if self.failures <= 0:
+                # The retried write is the slow one.
+                entered.set()
+                assert release.wait(timeout=5)
+            return super().write_trace(*args, **kwargs)
+
+    typed_store = SlowRetryStore(store, failures=1)
+    sampler = TailSampler(typed_store, settings, clock=clock)
+    start = clock.now - 500
+    assert sampler.ingest(span("t", "gw", start, error=True))["status"] == "write_failed"
+
+    clock.advance(settings.retry_base_ms + 1)
+    sweeper = threading.Thread(target=sampler.sweep)
+    sweeper.start()
+    assert entered.wait(timeout=5)
+
+    # While the sweeper's retry is on disk, other traces keep staging.
+    for i in range(20):
+        result = sampler.ingest(span("other", f"o-{i}", start + i))
+        assert result["accepted"] is True
+    assert sampler.staged_summary("other")["staged_spans"] == 20
+
+    release.set()
+    sweeper.join(timeout=5)
+    assert store.get_trace("t")["span_count"] == 1

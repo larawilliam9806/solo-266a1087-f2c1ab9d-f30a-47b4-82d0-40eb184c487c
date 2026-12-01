@@ -105,6 +105,12 @@ class TraceState:
     next_retry_ms: int = 0
     flushing: bool = False
 
+    # Token of the sweeper's latest schedule entry for this state.  An entry
+    # carrying any other token is stale: the trace was re-armed (e.g. a late
+    # report pushed its deadline back), or this state replaced an evicted
+    # one and the old entry must never touch it.
+    sched_token: int = 0
+
     @property
     def dropped(self) -> bool:
         return self.dropped_spans > 0
@@ -113,9 +119,16 @@ class TraceState:
     def staged_count(self) -> int:
         return len(self.staged)
 
-    def observe_start(self, request_start_ms: int) -> None:
+    def observe_start(self, request_start_ms: int) -> bool:
+        """Record a segment's request start.
+
+        Returns True when the trace's reporting window moved later, so the
+        caller can re-arm the sweeper for the new deadline.
+        """
         if request_start_ms > self.max_request_start_ms:
             self.max_request_start_ms = request_start_ms
+            return True
+        return False
 
     def window_end(self, retention_ms: int) -> int:
         """Last moment a report for this trace can still join it."""

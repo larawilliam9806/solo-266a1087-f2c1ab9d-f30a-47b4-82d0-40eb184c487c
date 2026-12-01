@@ -21,13 +21,24 @@ Design rules
   batch under the lock, releases the lock for the write, and re-takes it to
   commit the result.  The snapshot frees staging capacity before disk I/O,
   so other traces can keep staging while a write is in progress.
+* The sweeper keeps a min-heap of schedule entries keyed by the earlier of
+  a trace's window close and its write-retry time, so an idle round costs
+  one heap peek and never walks the staging table.  Every entry carries a
+  unique token that is also stored on the trace state; an entry whose token
+  no longer matches is stale and is discarded on pop.  A late report that
+  pushes the deadline back re-arms the trace, so a sweep planned for the
+  old deadline cannot remove it, and a trace re-staged after an eviction
+  can never be removed by the evicted state's entries.  The heap is rebuilt
+  as soon as it outgrows twice the number of staged traces, so scheduling
+  records stay linear in the live staging set.
 """
 
 from __future__ import annotations
 
+import heapq
 import threading
 import time
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from .config import Settings
 from .models import EvictedMarker, SpanIn, TraceState
@@ -55,6 +66,14 @@ class TailSampler:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.last_error: Optional[str] = None
+        # Sweeper schedule: a (due_ms, seq, trace_id) min-heap.  ``seq`` is a
+        # process-unique token also stored on the trace state; an entry is
+        # honoured only while it is that state's current token.
+        self._sched: List[Tuple[int, int, str]] = []
+        self._sched_seq = 0
+        # Eviction-marker expiries: a (due_ms, trace_id) min-heap, so pruning
+        # is also driven by due time instead of a full dict scan.
+        self._marker_sched: List[Tuple[int, str]] = []
 
     # -- lifecycle -----------------------------------------------------------
     def start(self) -> None:
@@ -79,6 +98,42 @@ class TailSampler:
                 self.sweep()
             except Exception as exc:  # a bad archive must not kill the sweeper
                 self.last_error = f"sweep: {exc!r}"
+
+    # -- scheduling ----------------------------------------------------------
+    def _next_event_ms_locked(self, trace: TraceState) -> int:
+        """Earliest moment the sweeper may have work for this trace."""
+        expiry = trace.window_end(self._settings.retention_ms) + 1
+        if trace.write_failed and trace.staged:
+            return min(expiry, trace.next_retry_ms)
+        return expiry
+
+    def _schedule_locked(self, trace: TraceState) -> None:
+        """(Re)arm the sweeper entry for a trace; the old entry goes stale."""
+        self._sched_seq += 1
+        trace.sched_token = self._sched_seq
+        due = self._next_event_ms_locked(trace)
+        heapq.heappush(self._sched, (due, self._sched_seq, trace.trace_id))
+        self._maybe_compact_sched_locked()
+
+    def _maybe_compact_sched_locked(self) -> None:
+        # Stale entries (re-arms, evictions, expiries) are dropped lazily on
+        # pop; rebuild once they could dominate, so the number of scheduling
+        # records stays linear in the number of staged traces.
+        if len(self._sched) <= 2 * len(self._traces) + 64:
+            return
+        entries: List[Tuple[int, int, str]] = []
+        for live in self._traces.values():
+            self._sched_seq += 1
+            live.sched_token = self._sched_seq
+            entries.append(
+                (
+                    self._next_event_ms_locked(live),
+                    self._sched_seq,
+                    live.trace_id,
+                )
+            )
+        heapq.heapify(entries)
+        self._sched = entries
 
     # -- ingest --------------------------------------------------------------
     def ingest(self, span: SpanIn) -> dict:
@@ -109,7 +164,15 @@ class TailSampler:
                 duplicate = False
                 trace.seen.add(span.span_id)
                 trace.staged.append(span)
-                trace.observe_start(span.request_start_ms)
+                if (
+                    trace.observe_start(span.request_start_ms)
+                    or trace.sched_token == 0
+                ):
+                    # First stage of this trace, or a late report that pushed
+                    # its deadline back: (re)arm the sweeper.  The previous
+                    # entry becomes stale, so a sweep planned for the old
+                    # deadline cannot remove this trace.
+                    self._schedule_locked(trace)
                 self._staged_spans += 1
                 if span.error:
                     trace.has_error = True
@@ -230,6 +293,9 @@ class TailSampler:
                     trace.retry_attempts = 0
                     trace.next_retry_ms = 0
                     trace.written.update(s.span_id for s in batch)
+                    # The trace lives on until its window closes; re-arm so a
+                    # now-obsolete retry entry goes stale.
+                    self._schedule_locked(trace)
                     last = {
                         "archived": True,
                         "written": True,
@@ -248,6 +314,8 @@ class TailSampler:
                 trace.write_failed = True
                 trace.retry_attempts += 1
                 trace.next_retry_ms = now + self._retry_delay_ms(trace)
+                # Arm the automatic retry for exactly its backoff time.
+                self._schedule_locked(trace)
                 self.last_error = f"write {trace_id}: {error}"
                 self._enforce_capacity_locked()
                 return {
@@ -309,60 +377,110 @@ class TailSampler:
             ),
             dropped_spans=lost,
         )
+        marker = self._evicted[trace.trace_id]
+        heapq.heappush(
+            self._marker_sched, (marker.expires_at_ms + 1, trace.trace_id)
+        )
+        if len(self._marker_sched) > 2 * len(self._evicted) + 64:
+            self._marker_sched = [
+                (m.expires_at_ms + 1, tid)
+                for tid, m in self._evicted.items()
+            ]
+            heapq.heapify(self._marker_sched)
 
     # -- sweeping ------------------------------------------------------------
     def sweep(self) -> dict:
-        """Expire windows, retry failed writes, and prune eviction markers."""
+        """Expire windows, retry failed writes, and prune eviction markers.
+
+        Due work is popped from the schedule heap, so an idle round costs
+        one heap peek and never iterates the staging table.
+        """
         now = self._clock()
+        due: List[TraceState] = []
         with self._lock:
-            for tid in [
-                k for k, m in self._evicted.items() if m.expires_at_ms < now
-            ]:
-                del self._evicted[tid]
-            retry_candidates = [
-                t
-                for t in self._traces.values()
-                if t.write_failed
-                and t.staged
-                and not t.flushing
-                and now >= t.next_retry_ms
-                and now <= t.window_end(self._settings.retention_ms)
-            ]
-            expired = [
-                t
-                for t in self._traces.values()
-                if now > t.window_end(self._settings.retention_ms)
-                and not t.flushing
-            ]
+            self._prune_evicted_locked(now)
+            while self._sched and self._sched[0][0] <= now:
+                _, seq, trace_id = heapq.heappop(self._sched)
+                trace = self._traces.get(trace_id)
+                if trace is None or trace.sched_token != seq:
+                    # Stale: re-armed since (e.g. a late report pushed the
+                    # deadline back), evicted, or already expired.
+                    continue
+                due.append(trace)
+            self._maybe_compact_sched_locked()
 
         retried = 0
-        for trace in retry_candidates:
-            if trace.staged and trace.write_failed:
+        removed = 0
+        for trace in due:
+            trace_id = trace.trace_id
+            with self._lock:
+                if self._traces.get(trace_id) is not trace or trace.flushing:
+                    # Gone or replaced; or a flush is in flight, whose
+                    # completion re-arms the trace.
+                    continue
+                expired = now > trace.window_end(self._settings.retention_ms)
+                retry_due = (
+                    not expired
+                    and trace.write_failed
+                    and bool(trace.staged)
+                    and now >= trace.next_retry_ms
+                )
+            if retry_due:
+                # The write never holds the lock, so other traces keep
+                # staging while the sweeper waits on SQLite.
                 outcome = self._flush_trace(trace)
                 if outcome is not None and outcome.get("written"):
                     retried += 1
-
-        removed = 0
-        for trace in expired:
-            # One last attempt for an errored trace that still holds data.
+                continue
+            if not expired:
+                # Woke up for a reason that no longer applies: re-arm for
+                # the trace's real next event.
+                self._rearm_trace(trace)
+                continue
+            # The window has closed: one last attempt for an errored trace
+            # that still holds data, then release the staging.
             if trace.staged and trace.has_error and not trace.write_failed:
                 self._flush_trace(trace)
             with self._lock:
-                if trace.flushing:
+                if trace.flushing or self._traces.get(trace_id) is not trace:
                     continue
-                if self._traces.get(trace.trace_id) is not trace:
+                if now <= trace.window_end(self._settings.retention_ms):
+                    # A late report pushed the deadline back while the flush
+                    # above was on disk: this sweep must not remove the trace.
+                    self._schedule_locked(trace)
                     continue
                 if trace.staged:
                     # The window closed with unwritable data; it can no longer
                     # be retried, so release the staging.
                     self._staged_spans -= trace.staged_count
                     trace.staged = []
-                self._traces.pop(trace.trace_id, None)
+                self._traces.pop(trace_id, None)
                 removed += 1
 
         with self._lock:
             self._enforce_capacity_locked()
         return {"retried": retried, "expired": removed}
+
+    def _rearm_trace(self, trace: TraceState) -> None:
+        with self._lock:
+            if (
+                self._traces.get(trace.trace_id) is trace
+                and not trace.flushing
+            ):
+                self._schedule_locked(trace)
+
+    def _prune_evicted_locked(self, now: int) -> None:
+        heap = self._marker_sched
+        while heap and heap[0][0] <= now:
+            _, trace_id = heapq.heappop(heap)
+            marker = self._evicted.get(trace_id)
+            if marker is None:
+                continue
+            if marker.expires_at_ms < now:
+                del self._evicted[trace_id]
+            else:
+                # The marker was extended after this entry was pushed.
+                heapq.heappush(heap, (marker.expires_at_ms + 1, trace_id))
 
     # -- reads ---------------------------------------------------------------
     def stats(self) -> dict:
@@ -372,6 +490,7 @@ class TailSampler:
                 "staged_spans": self._staged_spans,
                 "max_staged_spans": self._settings.max_staged_spans,
                 "eviction_markers": len(self._evicted),
+                "scheduled_events": len(self._sched),
                 "retention_ms": self._settings.retention_ms,
                 "last_error": self.last_error,
             }
